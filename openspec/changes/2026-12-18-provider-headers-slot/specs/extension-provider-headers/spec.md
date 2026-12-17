@@ -24,12 +24,16 @@
 
 ### Requirement: 处理器接收请求头信封
 
-宿主 SHALL 在每次 provider 请求前、派发完 `before_provider_request` 与 `before_provider_headers` 观察事件之后，以借入 JSON 字符串调用每个已注册处理器，信封 MUST 包含 `headers`（当前计划的额外请求头，名称→字符串值）、`sessionId`（字符串或 `null`）、`agentId`（字符串或 `null`）、`model`、`provider`、`baseUrl`。
+宿主 SHALL 在每次 provider 请求前、派发完 `before_provider_request` 与 `before_provider_headers` 观察事件之后，以借入 JSON 字符串调用每个已注册处理器，信封 MUST 包含 `headers`（当前计划的额外请求头，名称→字符串值）、`sessionId`（字符串或 `null`）、`agentId`（字符串或 `null`）、`model`、`provider`、`baseUrl`，以及 `contextWindow`、`maxTokens`（宿主模型配置中的正整数，未知时为 `null`）。
 
 #### Scenario: 信封字段完整
 - **WHEN** 宿主调用已注册的处理器
-- **THEN** `event_json` 可解析为对象，且同时包含 `headers`、`sessionId`、`agentId`、`model`、`provider`、`baseUrl` 六个键
+- **THEN** `event_json` 可解析为对象，且同时包含 `headers`、`sessionId`、`agentId`、`model`、`provider`、`baseUrl`、`contextWindow`、`maxTokens` 八个键
 
+
+#### Scenario: 未知模型容量
+- **WHEN** 模型配置的 `context_window` 或 `max_tokens` 为 0
+- **THEN** 信封中对应的 `contextWindow` / `maxTokens` 为 `null`，而不是 `0`
 #### Scenario: 显式会话身份优先
 - **WHEN** Agent 绑定了显式的 `ExtensionProviderContext`
 - **THEN** 信封中的 `sessionId`/`agentId` 等于该上下文的值，即使进程环境存在会话 id 环境变量也不回退

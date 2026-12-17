@@ -10,6 +10,7 @@
 - **观察事件**：`ExtensionProviderHooks::before_request`（`rpi-extensions/src/provider_hooks.rs`）当前派发 `BeforeProviderRequest`、`BeforeProviderHeaders` 后 `return None`；`from_session` 只在「有 provider 事件订阅」或「有 prompt transformer」时安装桥接。
 - **ABI 协商**：`PluginApi` 以 `abi_version`/`struct_size` 开头；`register_entrypoint` 只拷贝 `min(host_size, known_size)` 字节并把缺失尾部填 `None`；`vtable_grows_only_at_the_end` 测试钉死各尾部槽位相邻。
 - **Shared Host**：`rpi-cli/src/host/native_provider_hooks.rs` 通过 `ExtensionProviderHooks::from_session(..)` 复用同一桥接；注册清单审批枚举 `providerEvents` 为闭合集合（beforeRequest/beforeHeaders/afterResponse）。
+- **pi 侧 billion-context 插件的行为（rpi 版的参照）**：`ranxianglei/billion-context` 的 `src/agent/pi.ts` 在 `before_provider_headers` 处理器里：(a) 用 `detectProxyBase` 判定请求是否经 billion-context 代理——模型 `baseUrl` 以 `/bili/<上游 URL>` 为首段路径，或环境变量 `BILLION_CONTEXT_PROXY` 指向代理；`BILLION_CONTEXT_PLUGIN=0` 为总开关，无代理则直接返回不改头；(b) ACP 工具注册完成后打 `x-bili-plugin-conversation = ctx.sessionManager.getSessionId()`、`x-bili-plugin = "pi"`、`x-bili-plugin-purpose = "conversation"`、`x-bili-plugin-context-window = floor(model.contextWindow)`、`x-bili-plugin-model`（仅当值是 1..256 个可打印 ASCII 字符，`asciiHeaderValue`）、`x-bili-plugin-max-output`。代理侧只在带 `x-bili-plugin` 标记时才采信其余 `x-bili-plugin-*` 头（commit f0d3ebd）。
 
 ## Goals / Non-Goals
 
@@ -23,6 +24,8 @@
 - 不让插件看到 provider 最终注入的认证头，也不把 `opts.api_key` 放进信封（观察事件 `BeforeProviderRequest` 已另行携带 `apiKey`，本槽位不重复）。
 - 不缓存结果（与 `before_agent_start` 的「每 prompt 一次」不同）：每次 provider 请求都重新调用，允许插件按会话/请求动态决定。
 - 不为 Shared Host 扩展审批枚举。
+- rpi 版 billion-context 插件不实现 ACP 工具注册、manifest 拉取、代理自举、增量轮次、子代理注册；它只复刻请求头注入这一段（D9）。
+- 不在信封中暴露 `opts.api_key` 或 provider 最终注入的认证头。
 
 ## Decisions
 
@@ -73,12 +76,15 @@ pub fn register_before_provider_headers(
   "model":     "<model.id>",
   "provider":  "<model.provider>",
   "baseUrl":   "<model.base_url>"
+  "contextWindow": <u64> | null,             // model.context_window；0 视为未知 → null
+  "maxTokens":     <u64> | null              // model.max_tokens；0 视为未知 → null
 }
 ```
 
 - `headers` 初始值为 `opts.headers`（与 `BeforeProviderHeaders` 观察事件同一对象），**不含** provider 稍后注入的认证头。
 - 身份字段：`ExtensionProviderContext` 为 `Some` 时取其 `session_id`/`agent_id`（与 `decorate` 一致，不回退环境变量）；为 `None`（单会话 CLI 路径）时 `agentId` 为 `null`，`sessionId` 取 `SESSION_ID_ENV` 环境变量——与 `before_agent_start_event` 的既有规则相同。实现时把 `before_agent_start_event` 中的 session id 解析抽成 `fn resolve_session_id(identity: Option<&ExtensionProviderContext>) -> Option<String>` 供两处复用，不改既有测试断言。
 
+- `contextWindow`/`maxTokens` 是为 rpi 版 billion-context 插件补充的（D9）：pi 侧从 `ctx.model.contextWindow` / `maxTokens` 读，rpi 的 `Model` 对应 `context_window: u64` / `max_tokens: u64`。只读、来自宿主已持有的 `Model`，不增加任何敏感信息；其他处理器可忽略。
 **处理器 → 宿主（`out`，插件所有）**：
 
 ```json
@@ -119,6 +125,8 @@ let base = serde_json::json!({
     "sessionId": resolve_session_id(self.context.as_ref()),
     "agentId": self.context.as_ref().and_then(|c| c.agent_id.clone()),
     "model": model.id, "provider": model.provider, "baseUrl": model.base_url,
+    "contextWindow": (model.context_window > 0).then_some(model.context_window),
+    "maxTokens": (model.max_tokens > 0).then_some(model.max_tokens),
 });
 emit_before_provider_headers(opts.headers.as_ref(), &base, &self.snapshot)
     .map(|headers| SimpleStreamOptionsPatch { headers: Some(headers), ..Default::default() })
@@ -180,6 +188,37 @@ unsafe impl Sync for BeforeProviderHeadersHandler {}
 
 `rpi-cli/src/host` 的注册清单审批（`nativeHooks.registrations.providerEvents`）是闭合枚举，注册了本槽位的插件在 Shared Host 中仍按既有规则被拒绝为 Provider observer。本 change 在 `docs/extensions/authoring.md` 槽位说明中明确标注「Shared Host 审批未覆盖此槽位」，不改审批代码。
 
+### D9. rpi 版 billion-context 插件（`examples/billion-context-rpi`）
+
+**定位**：新槽位的真实用例 + 门 2 前 QA 实跑验收的测试插件。只复刻 pi 侧「在 `before_provider_headers` 上打 `x-bili-plugin-*` 头」这一段行为；**不复刻** ACP 工具注册 / manifest 拉取 / 代理自举 / 增量轮次 / 子代理注册（见 Non-Goals）。
+
+**包形态**：workspace 新成员 `examples/billion-context-rpi`（package `billion-context-rpi`），`crate-type = ["cdylib", "rlib"]`——`rlib` 让纯逻辑可以用 `cargo test -p billion-context-rpi` 单测，`cdylib` 供 rpi 加载。依赖仅 `rpi-plugin-sdk`、`serde`、`serde_json`。入口 `export_plugin!`，用 `rpi_plugin_sdk::register_before_provider_headers(api, on_before_provider_headers, null_mut())` 注册；返回 `-1`（宿主无槽位）时记一条日志并正常返回 `0`，与其余注册无关。
+
+**逻辑分层**：`extern "C"` 处理器只做 JSON 进/出，判定放在纯函数里便于测试：
+
+```rust
+/// 返回要写入 out 的 JSON（`{"headers":{...}}` 或 `{}`）。
+pub fn stamp_headers(envelope: &serde_json::Value, env: &StampEnv) -> serde_json::Value;
+
+pub struct StampEnv {
+    pub proxy_base: Option<String>,   // detect_proxy_base 的结果
+    pub stamp_marker: bool,           // RPI_BILI_PLUGIN_MARKER=1
+    pub agent: String,                // "rpi"，BILLION_CONTEXT_PLUGIN_AGENT 可覆盖
+}
+```
+
+**行为（镜像 pi 侧，差异处显式标注）**：
+
+1. **代理检测** `detect_proxy_base(baseUrl, env)`：`baseUrl` 解析为 URL 且首段路径为 `bili`、其后为 `/(responses/)?https?://` → 代理 origin = `scheme//host`；否则取 `BILLION_CONTEXT_PROXY`（trim 后非空）；`BILLION_CONTEXT_PLUGIN=0` → `None`。`None` → 返回 `{}`（不改头）。
+   *与 pi 的差异*：pi 的检测在扩展加载时还会自举本地代理；rpi 版不自举，只读 env / URL。
+2. **会话头** `x-bili-plugin-conversation`：值 = 信封 `sessionId`（字符串）。`null` 时**不打**该头（镜像 pi 的 `if (sid !== undefined)`）。插件**不自造**会话 id——会话身份的唯一来源是宿主（显式 Agent context 或单会话 CLI 的 `RPI_SESSION_ID`，见 D2）。
+3. **模型信息头**：`x-bili-plugin-context-window` = `contextWindow`（> 0 时取整，否则不打）；`x-bili-plugin-model` = `model`，仅当通过 `asciiHeaderValue`（`^[\x21-\x7e]{1,256}$`）时打，否则**跳过该头**而不是让整个补丁被宿主丢弃（D5 是整处理器原子的）；`x-bili-plugin-max-output` = `maxTokens`（> 0 时）。
+4. **标记头** `x-bili-plugin`：**默认不打**，`RPI_BILI_PLUGIN_MARKER=1` 时打，值为 `agent`。*与 pi 的差异及理由*：该标记告诉代理「客户端原生持有 ACP 工具，跳过 wire 级注入」；rpi 版没有 ACP 工具，默认打标记会让真实代理关闭注入而模型又拿不到工具，静默破坏压缩。QA 对本地 mock 验收不依赖代理语义，需要时用 env 打开。代理只凭标记采信其他 `x-bili-plugin-*` 头，因此对接真实代理的完整体验留待后续 change（见 Open Questions）。
+5. **不打 `x-bili-plugin-purpose`**：pi 侧硬编码 `"conversation"` 是因为 pi 没有辅助 LLM 调用；rpi 有压缩/标题等辅助请求，误声明会让代理错误分类，故省略。
+6. **覆盖语义**：插件只做「设置/覆盖」（字符串值），**从不返回 `null`**（不删除任何头）。每次请求无状态重算，链式语义（D4）下它通常作为唯一的 `before_provider_headers` 处理器。
+
+**QA 验收用法**：`RPI_BILI_PLUGIN_MARKER=1 BILLION_CONTEXT_PROXY=http://127.0.0.1:<mock>` 启动 rpi 并加载本插件，模型 `baseUrl` 指向同一个本地 mock server；mock 记录收到的请求头，断言含 `x-bili-plugin`、`x-bili-plugin-conversation = <会话 id>`、`x-bili-plugin-context-window`、`x-bili-plugin-model`，且 `authorization` 原样保留。
+
 ## Risks / Trade-offs
 
 - [插件返回非法头导致请求失败] → D5 在 FFI 边界校验，非法补丁整体丢弃并 `warn!`，请求照常发出；单测覆盖 CR/LF、非法 token、类型错误。
@@ -188,6 +227,8 @@ unsafe impl Sync for BeforeProviderHeadersHandler {}
 - [每次请求多一次 JSON 序列化 + N 次 FFI 调用] → 仅当会话注册了本槽位才进入该路径（`from_session` 条件 + `emit_*` 早返回）；无订阅者的会话零开销。
 - [`struct_size` 协商被绕过（插件直接读槽位字段）] → SDK 文档要求经包装函数注册；`vtable_grows_only_at_the_end` 钉住新槽位紧邻 `register_argument_suggester`，防止后续有人在中间插入。
 - [Shared Host 用户期望新槽位可用] → 文档显式标注为已知限制，后续 change 处理审批枚举扩展。
+- [rpi 版插件默认不打 `x-bili-plugin` 标记，对接真实代理时其他 `x-bili-plugin-*` 头不被采信] → 这是刻意的：标记会让代理关闭 wire 级工具注入，而 rpi 版没有 ACP 工具。需要时 `RPI_BILI_PLUGIN_MARKER=1` 打开；完整对接留待后续 change。
+- [插件把非 ASCII 的 model id 直接塞进头值，导致整处理器补丁被 D5 丢弃] → D9 第 3 条要求插件先过 `asciiHeaderValue` 再决定是否打该头；单测覆盖「非 ASCII model → 不打 model 头但其余头照打」。
 
 ## Migration Plan
 
@@ -197,4 +238,5 @@ unsafe impl Sync for BeforeProviderHeadersHandler {}
 
 ## Open Questions
 
-无。所有会影响 specs / 任务拆分的问题均已在上述决策中定案。
+- rpi 版 billion-context 插件是否要进一步实现 ACP 工具注册以对接真实代理（届时 `x-bili-plugin` 标记应默认打开）？不影响本 change 的 specs、槽位设计与任务拆分，留给后续 change 决定。
+其余会影响 specs / 槽位设计 / 任务拆分的问题均已在上述决策中定案。

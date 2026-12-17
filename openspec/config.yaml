@@ -1,0 +1,33 @@
+schema: spec-driven
+
+context: |
+  pi-rust（rpi）：pi coding agent 的 Rust 实现，Cargo workspace（crates/rpi-cli、rpi-ai、rpi-plugin-sdk、rpi-extensions、rpi-harness 等）。
+  本仓库是 SwenChan/pi-rust fork，用于 RustPI 小队实验；行为改动必须先有 openspec change。
+  插件 ABI 规范见 docs/extensions/authoring.md；交付标准：cargo fmt、cargo clippy 无警告、相关 cargo test 通过。
+
+context: |
+  Language: zh
+  All artifacts must be written in zh.
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always state what is out of scope
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing
